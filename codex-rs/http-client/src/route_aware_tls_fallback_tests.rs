@@ -27,16 +27,9 @@ use crate::HttpClientBuilder;
 use crate::HttpClientTlsConfig;
 use crate::client::RequestLogging;
 use crate::client::TransportClient;
-use crate::tls_backend_fallback::should_retry_with_rustls;
+use crate::tls_backend_fallback::should_retry_with_native_tls;
 
 const PROTOCOL_VERSION_TLS_ALERT: &[u8] = &[21, 3, 3, 0, 2, 2, 70];
-
-// Schannel ARM needs TLS 1.1 to expose the protocol-version alert; the x64 CI image
-// disables TLS 1.1, so x64 and other platforms retain TLS 1.2.
-#[cfg(all(windows, target_arch = "aarch64"))]
-const NATIVE_TLS_TEST_VERSION: reqwest::tls::Version = reqwest::tls::Version::TLS_1_1;
-#[cfg(not(all(windows, target_arch = "aarch64")))]
-const NATIVE_TLS_TEST_VERSION: reqwest::tls::Version = reqwest::tls::Version::TLS_1_2;
 
 type SuccessfulTlsFallbackServer = (
     String,
@@ -46,7 +39,7 @@ type SuccessfulTlsFallbackServer = (
 );
 
 #[tokio::test]
-async fn default_pool_does_not_retry_a_native_tls_protocol_failure() {
+async fn default_pool_does_not_retry_a_rustls_tls_failure() {
     let (url, attempts, stop_server) =
         spawn_protocol_version_rejection_server(/*maximum_attempts*/ 2)
             .expect("TLS rejection server should start");
@@ -54,7 +47,7 @@ async fn default_pool_does_not_retry_a_native_tls_protocol_failure() {
         HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         ClientRouteClass::Other,
     );
-    use_native_tls_for_direct_route(&pool);
+    use_rustls_tls_for_direct_route(&pool);
     let request = reqwest::Request::new(
         Method::POST,
         reqwest::Url::parse(&url).expect("valid HTTPS URL"),
@@ -63,7 +56,7 @@ async fn default_pool_does_not_retry_a_native_tls_protocol_failure() {
     let error = pool
         .send_with_resolver(request, |_| async { Ok(OutboundProxyRoute::Direct) })
         .await
-        .expect_err("ordinary traffic should preserve the native TLS failure");
+        .expect_err("ordinary traffic should preserve the rustls failure");
 
     let _ = stop_server.send(());
     assert!(error.is_connect());
@@ -77,7 +70,7 @@ async fn default_pool_does_not_retry_a_native_tls_protocol_failure() {
 }
 
 #[tokio::test]
-async fn retries_a_native_tls_protocol_failure_once_with_rustls() {
+async fn retries_a_rustls_tls_failure_once_with_native_tls() {
     let (url, attempts, stop_server) =
         spawn_protocol_version_rejection_server(/*maximum_attempts*/ 2)
             .expect("TLS rejection server should start");
@@ -86,7 +79,7 @@ async fn retries_a_native_tls_protocol_failure_once_with_rustls() {
         ClientRouteClass::Other,
     )
     .with_tls_backend_fallback();
-    use_native_tls_for_direct_route(&pool);
+    use_rustls_tls_for_direct_route(&pool);
     let destination = reqwest::Url::parse(&url).expect("valid HTTPS URL");
     let mut request = reqwest::Request::new(Method::POST, destination.clone());
     *request.body_mut() = Some(Bytes::from_static(b"mcp-initialize").into());
@@ -104,13 +97,16 @@ async fn retries_a_native_tls_protocol_failure_once_with_rustls() {
             .expect("TLS server should finish")
             .expect("TLS server should reject both connections"),
         2,
-        "native TLS protocol failure should retry with rustls: {error:?}"
+        "rustls TLS failure should retry with native TLS: {error:?}"
     );
-    let rustls_clients = pool.rustls_clients.as_ref().expect("TLS fallback cache");
+    let native_tls_clients = pool
+        .native_tls_clients
+        .as_ref()
+        .expect("TLS fallback cache");
     assert_eq!(
         (
-            rustls_clients.requires_rustls(&destination, &OutboundProxyRoute::Direct),
-            rustls_clients
+            native_tls_clients.requires_native_tls(&destination, &OutboundProxyRoute::Direct),
+            native_tls_clients
                 .client_for_route(&OutboundProxyRoute::Direct)
                 .is_some(),
         ),
@@ -119,7 +115,7 @@ async fn retries_a_native_tls_protocol_failure_once_with_rustls() {
 }
 
 #[tokio::test]
-async fn retries_a_native_tls_failure_after_another_request_caches_rustls() {
+async fn retries_a_rustls_failure_after_another_request_caches_native_tls() {
     let (url, attempts, stop_server) =
         spawn_protocol_version_rejection_server(/*maximum_attempts*/ 2)
             .expect("TLS rejection server should start");
@@ -128,32 +124,32 @@ async fn retries_a_native_tls_failure_after_another_request_caches_rustls() {
         ClientRouteClass::Other,
     )
     .with_tls_backend_fallback();
-    use_native_tls_for_direct_route(&pool);
+    use_rustls_tls_for_direct_route(&pool);
     let destination = reqwest::Url::parse(&url).expect("valid HTTPS URL");
-    let (route, native_client, selected_tls_backend) = pool
+    let (route, rustls_client, selected_tls_backend) = pool
         .client_for_url_with_resolver(destination.as_str(), |_| async {
             Ok(OutboundProxyRoute::Direct)
         })
         .await
-        .expect("native TLS client should resolve");
-    assert_eq!(selected_tls_backend, SelectedTlsBackend::TransportDefault);
+        .expect("rustls client should resolve");
+    assert_eq!(selected_tls_backend, SelectedTlsBackend::Rustls);
 
     let request = reqwest::Request::new(Method::POST, destination.clone());
     let replay = request.try_clone().expect("request should be replayable");
-    let error = native_client
+    let error = rustls_client
         .execute_without_request_logging(request)
         .await
-        .expect_err("native TLS handshake should fail");
-    let rustls_client = pool
-        .rustls_client_for_route(&route)
-        .expect("rustls fallback client should build");
-    pool.rustls_clients
+        .expect_err("rustls handshake should fail");
+    let native_tls_client = pool
+        .native_tls_client_for_route(&route)
+        .expect("native TLS fallback client should build");
+    pool.native_tls_clients
         .as_ref()
         .expect("TLS fallback cache")
-        .remember(&destination, &route, rustls_client);
+        .remember(&destination, &route, native_tls_client);
 
     let error = pool
-        .retry_with_rustls(
+        .retry_with_native_tls(
             &route,
             selected_tls_backend,
             Some(&replay),
@@ -174,12 +170,12 @@ async fn retries_a_native_tls_failure_after_another_request_caches_rustls() {
             .expect("TLS server should finish")
             .expect("TLS server should reject both connections"),
         2,
-        "an in-flight native TLS failure should retry despite a concurrent cache update"
+        "an in-flight rustls failure should retry despite a concurrent cache update"
     );
 }
 
 #[tokio::test]
-async fn does_not_retry_a_cached_rustls_tls_protocol_failure() {
+async fn does_not_retry_a_cached_native_tls_failure() {
     let (url, attempts, stop_server) =
         spawn_protocol_version_rejection_server(/*maximum_attempts*/ 2)
             .expect("TLS rejection server should start");
@@ -189,19 +185,19 @@ async fn does_not_retry_a_cached_rustls_tls_protocol_failure() {
     )
     .with_tls_backend_fallback();
     let destination = reqwest::Url::parse(&url).expect("valid HTTPS URL");
-    let rustls_client = pool
-        .rustls_client_for_route(&OutboundProxyRoute::Direct)
-        .expect("rustls fallback client should build");
-    pool.rustls_clients
+    let native_tls_client = pool
+        .native_tls_client_for_route(&OutboundProxyRoute::Direct)
+        .expect("native TLS fallback client should build");
+    pool.native_tls_clients
         .as_ref()
         .expect("TLS fallback cache")
-        .remember(&destination, &OutboundProxyRoute::Direct, rustls_client);
+        .remember(&destination, &OutboundProxyRoute::Direct, native_tls_client);
     let request = reqwest::Request::new(Method::POST, destination);
 
     let error = pool
         .send_with_resolver(request, |_| async { Ok(OutboundProxyRoute::Direct) })
         .await
-        .expect_err("cached rustls TLS handshake should fail");
+        .expect_err("cached native TLS handshake should fail");
 
     let _ = stop_server.send(());
     assert!(error.is_connect());
@@ -211,22 +207,22 @@ async fn does_not_retry_a_cached_rustls_tls_protocol_failure() {
             .expect("TLS server should finish")
             .expect("TLS server should reject one connection"),
         1,
-        "a cached rustls client must not retry against itself"
+        "a cached native TLS client must not retry against itself"
     );
 }
 
 #[tokio::test]
-async fn successful_rustls_fallback_replays_the_request_and_reuses_the_destination() {
+async fn successful_native_tls_fallback_replays_the_request_and_reuses_the_destination() {
     assert_tls_fallback_replay(/*private_body*/ false).await;
 }
 
 #[tokio::test]
-async fn private_body_recovers_with_rustls_without_following_the_redirect() {
+async fn private_body_recovers_with_native_tls_without_following_the_redirect() {
     assert_tls_fallback_replay(/*private_body*/ true).await;
 }
 
 async fn assert_tls_fallback_replay(private_body: bool) {
-    let (url, trusted_rustls_client, observed_requests, certificate_pem) =
+    let (url, trusted_native_tls_client, observed_requests, certificate_pem) =
         spawn_successful_tls_fallback_server().expect("TLS fallback server should start");
     let mut client_builder = HttpClientBuilder::new();
     client_builder.tls = HttpClientTlsConfig::default()
@@ -238,20 +234,24 @@ async fn assert_tls_fallback_replay(private_body: bool) {
         client_builder,
     )
     .with_tls_backend_fallback();
-    use_native_tls_for_direct_route(&pool);
+    use_rustls_tls_for_direct_route(&pool);
     let destination = reqwest::Url::parse(&url).expect("valid HTTPS URL");
     let existing_destination =
         reqwest::Url::parse("https://another-mcp.example.com/mcp").expect("valid HTTPS URL");
-    let rustls_clients = pool.rustls_clients.as_ref().expect("TLS fallback cache");
+    let native_tls_clients = pool
+        .native_tls_clients
+        .as_ref()
+        .expect("TLS fallback cache");
 
-    // Another destination may already have established a trusted rustls client on this route.
-    // The test destination must still attempt native TLS before reusing that route-level client.
-    rustls_clients.remember(
+    // Another destination may already have established a trusted native TLS client on this
+    // route. The test destination must still attempt rustls before reusing that route-level
+    // client.
+    native_tls_clients.remember(
         &existing_destination,
         &OutboundProxyRoute::Direct,
-        trusted_rustls_client,
+        trusted_native_tls_client,
     );
-    assert!(!rustls_clients.requires_rustls(&destination, &OutboundProxyRoute::Direct));
+    assert!(!native_tls_clients.requires_native_tls(&destination, &OutboundProxyRoute::Direct));
 
     let (body, status) = if private_body {
         ("private-initialize", http::StatusCode::TEMPORARY_REDIRECT)
@@ -267,7 +267,7 @@ async fn assert_tls_fallback_replay(private_body: bool) {
             Ok(OutboundProxyRoute::Direct)
         })
         .await
-        .expect("native TLS protocol failure should recover with rustls");
+        .expect("rustls TLS failure should recover with native TLS");
 
     assert_eq!(initialize_response.status(), status);
     assert_eq!(
@@ -277,20 +277,20 @@ async fn assert_tls_fallback_replay(private_body: bool) {
             .expect("fallback response body should be readable"),
         "ok"
     );
-    assert!(rustls_clients.requires_rustls(&destination, &OutboundProxyRoute::Direct));
+    assert!(native_tls_clients.requires_native_tls(&destination, &OutboundProxyRoute::Direct));
 
     let mut tool_request = reqwest::Request::new(Method::POST, destination);
     *tool_request.body_mut() = Some(Bytes::from_static(b"mcp-tool-call").into());
     let tool_response = pool
         .send_with_resolver(tool_request, |_| async { Ok(OutboundProxyRoute::Direct) })
         .await
-        .expect("remembered destination should reuse rustls without another native TLS attempt");
+        .expect("remembered destination should reuse native TLS without another rustls attempt");
 
     assert_eq!(
         tool_response
             .text()
             .await
-            .expect("cached rustls response body should be readable"),
+            .expect("cached native TLS response body should be readable"),
         "ok"
     );
     assert_eq!(
@@ -303,7 +303,7 @@ async fn assert_tls_fallback_replay(private_body: bool) {
 }
 
 #[tokio::test]
-async fn retries_a_tls_protocol_failure_when_request_url_contains_certificate_markers() {
+async fn retries_a_tls_failure_when_request_url_contains_certificate_markers() {
     let (url, attempts, stop_server) =
         spawn_protocol_version_rejection_server(/*maximum_attempts*/ 2)
             .expect("TLS rejection server should start");
@@ -312,7 +312,7 @@ async fn retries_a_tls_protocol_failure_when_request_url_contains_certificate_ma
         ClientRouteClass::Other,
     )
     .with_tls_backend_fallback();
-    use_native_tls_for_direct_route(&pool);
+    use_rustls_tls_for_direct_route(&pool);
     let mut destination = reqwest::Url::parse(&url).expect("valid HTTPS URL");
     destination.set_path("/certificate/hostname/expired/revoked/mcp");
     let request = reqwest::Request::new(Method::POST, destination);
@@ -344,7 +344,7 @@ async fn does_not_retry_a_non_replayable_streaming_request() {
         ClientRouteClass::Other,
     )
     .with_tls_backend_fallback();
-    use_native_tls_for_direct_route(&pool);
+    use_rustls_tls_for_direct_route(&pool);
     let mut request = reqwest::Request::new(
         Method::POST,
         reqwest::Url::parse(&url).expect("valid HTTPS URL"),
@@ -359,16 +359,16 @@ async fn does_not_retry_a_non_replayable_streaming_request() {
     let error = pool
         .send_with_resolver(request, |_| async { Ok(OutboundProxyRoute::Direct) })
         .await
-        .expect_err("non-replayable request should preserve the native TLS failure");
+        .expect_err("non-replayable request should preserve the rustls failure");
 
     let _ = stop_server.send(());
     assert!(error.is_connect());
     let RouteAwareRequestError::Request(ref request_error) = error else {
-        panic!("expected native TLS request error, got {error:?}");
+        panic!("expected rustls request error, got {error:?}");
     };
     assert!(
-        should_retry_with_rustls(request_error),
-        "native TLS protocol failure should be retryable: {request_error:?}"
+        should_retry_with_native_tls(request_error),
+        "rustls TLS failure should be retryable: {request_error:?}"
     );
     assert_eq!(
         attempts
@@ -379,14 +379,14 @@ async fn does_not_retry_a_non_replayable_streaming_request() {
     );
 }
 
-fn use_native_tls_for_direct_route(pool: &RouteAwareClientPool) {
-    // Start with reqwest's default native backend even when the environment supplies a CA bundle.
+fn use_rustls_tls_for_direct_route(pool: &RouteAwareClientPool) {
+    // Start with the default rustls backend even when the environment supplies a CA bundle.
+    codex_utils_rustls_provider::ensure_rustls_crypto_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
-        .min_tls_version(NATIVE_TLS_TEST_VERSION)
-        .max_tls_version(NATIVE_TLS_TEST_VERSION)
+        .use_rustls_tls()
         .build()
-        .expect("native TLS client should build");
+        .expect("rustls client should build");
     pool.clients.lock().expect("client cache lock").insert(
         OutboundProxyRoute::Direct,
         TransportClient::new(client, RequestLogging::Enabled, http::HeaderMap::new()),
@@ -406,9 +406,10 @@ fn spawn_successful_tls_fallback_server() -> io::Result<SuccessfulTlsFallbackSer
             .with_single_cert(vec![certificate.clone()], private_key)
             .map_err(io::Error::other)?,
     );
-    let trusted_rustls_client = TransportClient::new(
+    // The transport default backend is native TLS, so this trusted client takes the same
+    // backend as a client remembered by a successful fallback.
+    let trusted_native_tls_client = TransportClient::new(
         reqwest::Client::builder()
-            .use_rustls_tls()
             .add_root_certificate(
                 reqwest::Certificate::from_der(certificate.as_ref()).map_err(io::Error::other)?,
             )
@@ -450,11 +451,11 @@ fn spawn_successful_tls_fallback_server() -> io::Result<SuccessfulTlsFallbackSer
                 stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
                 if connection_index == 0 {
-                    let mut client_hello = [0_u8; 2_048];
+                    let mut client_hello = [0_u8; 4_096];
                     if stream.read(&mut client_hello)? == 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "native TLS peer closed before sending a ClientHello",
+                            "rustls peer closed before sending a ClientHello",
                         ));
                     }
                     stream.write_all(PROTOCOL_VERSION_TLS_ALERT)?;
@@ -472,7 +473,7 @@ fn spawn_successful_tls_fallback_server() -> io::Result<SuccessfulTlsFallbackSer
                     if bytes_read == 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "rustls peer closed before sending HTTP headers",
+                            "native TLS peer closed before sending HTTP headers",
                         ));
                     }
                     request.extend_from_slice(&chunk[..bytes_read]);
@@ -501,7 +502,7 @@ fn spawn_successful_tls_fallback_server() -> io::Result<SuccessfulTlsFallbackSer
                     if bytes_read == 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "rustls peer closed before sending the HTTP body",
+                            "native TLS peer closed before sending the HTTP body",
                         ));
                     }
                     request.extend_from_slice(&chunk[..bytes_read]);
@@ -524,7 +525,7 @@ fn spawn_successful_tls_fallback_server() -> io::Result<SuccessfulTlsFallbackSer
 
     Ok((
         format!("https://{address}/mcp"),
-        trusted_rustls_client,
+        trusted_native_tls_client,
         requests_rx,
         certificate_pem,
     ))
@@ -551,7 +552,7 @@ fn spawn_protocol_version_rejection_server(
                     Ok((mut stream, _)) => {
                         stream.set_nonblocking(false)?;
                         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-                        let mut client_hello = [0_u8; 2_048];
+                        let mut client_hello = [0_u8; 4_096];
                         if stream.read(&mut client_hello)? == 0 {
                             return Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,

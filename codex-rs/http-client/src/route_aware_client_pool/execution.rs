@@ -28,7 +28,7 @@ use crate::route_aware_redirect::is_redirect;
 use crate::route_aware_redirect::redirect_request;
 use crate::route_aware_redirect::redirect_url;
 use crate::route_aware_redirect::remove_sensitive_headers;
-use crate::tls_backend_fallback::should_retry_with_rustls;
+use crate::tls_backend_fallback::should_retry_with_native_tls;
 #[cfg(windows)]
 use crate::windows_proxy_auth::ProxyPipe;
 
@@ -161,7 +161,7 @@ impl RouteAwareClientPool {
                         .await
                     }
                     Err(RouteAwareRequestError::Request(error)) => {
-                        self.retry_with_rustls(
+                        self.retry_with_native_tls(
                             &current_route,
                             selected_tls_backend,
                             replay.as_ref(),
@@ -238,7 +238,7 @@ impl RouteAwareClientPool {
         }
     }
 
-    pub(super) async fn retry_with_rustls(
+    pub(super) async fn retry_with_native_tls(
         &self,
         current_route: &OutboundProxyRoute,
         selected_tls_backend: SelectedTlsBackend,
@@ -247,7 +247,7 @@ impl RouteAwareClientPool {
         error: reqwest::Error,
         timeout_deadline: Option<tokio::time::Instant>,
     ) -> Result<reqwest::Response, RouteAwareRequestError> {
-        let Some(rustls_clients) = self.rustls_clients.as_ref() else {
+        let Some(native_tls_clients) = self.native_tls_clients.as_ref() else {
             return Err(error.into());
         };
         let Some(replay) = replay else {
@@ -256,8 +256,10 @@ impl RouteAwareClientPool {
         let current_url = replay.url();
 
         if current_url.scheme() != "https"
-            || selected_tls_backend == SelectedTlsBackend::RustlsFallback
-            || !should_retry_with_rustls(&error)
+            || selected_tls_backend == SelectedTlsBackend::NativeTlsFallback
+            // A retry would repeat the handshake on the same backend.
+            || self.client_builder.requires_rustls()
+            || !should_retry_with_native_tls(&error)
         {
             return Err(error.into());
         }
@@ -266,19 +268,19 @@ impl RouteAwareClientPool {
             return Err(error.into());
         };
 
-        let candidate = rustls_clients.client_for_route(current_route);
+        let candidate = native_tls_clients.client_for_route(current_route);
         #[cfg(windows)]
         let candidate = match proxy_pipe {
             Some(pipe) => Some(self.windows_proxy_client(
                 current_route,
-                SelectedTlsBackend::RustlsFallback,
+                SelectedTlsBackend::NativeTlsFallback,
                 pipe,
             )?),
             None => candidate,
         };
         let mut fallback_client = match candidate {
             Some(client) => client,
-            None => self.rustls_client_for_route(current_route)?,
+            None => self.native_tls_client_for_route(current_route)?,
         };
         fallback_client.request_logging = self.client_builder.request_logging;
 
@@ -294,7 +296,7 @@ impl RouteAwareClientPool {
 
         tracing::info!(
             event.name = "codex.http_client.tls_backend_fallback",
-            "HTTP client switched to rustls after a TLS protocol negotiation failure"
+            "HTTP client switched to native TLS after a rustls connection failure"
         );
 
         // A Windows auth pipe serves this destination alone, so it cannot enter the route cache.
@@ -302,7 +304,7 @@ impl RouteAwareClientPool {
         if proxy_pipe.is_some() {
             return Ok(response);
         }
-        rustls_clients.remember(current_url, current_route, fallback_client);
+        native_tls_clients.remember(current_url, current_route, fallback_client);
         Ok(response)
     }
 
@@ -346,7 +348,7 @@ impl RouteAwareClientPool {
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
-                self.retry_with_rustls(
+                self.retry_with_native_tls(
                     current_route,
                     selected_tls_backend,
                     replay,
@@ -371,8 +373,8 @@ impl RouteAwareClientPool {
             .clone()
             .without_redirects()
             .with_windows_proxy_pipe(pipe);
-        if backend == SelectedTlsBackend::RustlsFallback {
-            builder = builder.with_rustls_tls();
+        if backend == SelectedTlsBackend::NativeTlsFallback {
+            builder = builder.with_native_tls();
         }
         builder
             .build_for_resolved_route(&self.http_client_factory, self.route_class, route)

@@ -54,8 +54,8 @@ pub struct HttpClientBuilder {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum TlsBackend {
-    #[default]
     TransportDefault,
+    #[default]
     Rustls,
 }
 
@@ -107,8 +107,6 @@ impl HttpClientBuilder {
 
     /// Uses HTTP/2 for SDKs such as gRPC that require framed bidirectional bodies.
     pub fn http2_prior_knowledge(mut self) -> Self {
-        // Native TLS may lack ALPN support; HTTPS HTTP/2 requires advertising h2.
-        self.tls_backend = TlsBackend::Rustls;
         self.http2_prior_knowledge = true;
         self
     }
@@ -149,9 +147,22 @@ impl HttpClientBuilder {
         self.request_logging == RequestLogging::Enabled
     }
 
-    pub(crate) fn with_rustls_tls(mut self) -> Self {
-        self.tls_backend = TlsBackend::Rustls;
+    /// Uses the transport's default native TLS backend instead of rustls.
+    ///
+    /// This exists for the per-destination TLS backend fallback. Client identities and
+    /// HTTP/2 prior knowledge still require rustls.
+    pub(crate) fn with_native_tls(mut self) -> Self {
+        self.tls_backend = TlsBackend::TransportDefault;
         self
+    }
+
+    fn uses_rustls(&self) -> bool {
+        self.tls_backend == TlsBackend::Rustls || self.requires_rustls()
+    }
+
+    pub(crate) fn requires_rustls(&self) -> bool {
+        // Native TLS may lack ALPN support; HTTPS HTTP/2 requires advertising h2.
+        self.http2_prior_knowledge || self.tls.client_identity.is_some()
     }
 
     /// Sends HTTP/2 keepalive pings while a request stream is open.
@@ -375,6 +386,7 @@ impl HttpClientBuilder {
     }
 
     fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
+        let uses_rustls = self.uses_rustls();
         let mut builder = reqwest::Client::builder();
         #[cfg(unix)]
         if let Some(path) = self.unix_socket {
@@ -395,9 +407,17 @@ impl HttpClientBuilder {
                 .http2_keep_alive_interval(interval)
                 .http2_keep_alive_timeout(timeout);
         }
-        if self.tls_backend == TlsBackend::Rustls || self.tls.client_identity.is_some() {
+        if uses_rustls {
             ensure_rustls_crypto_provider();
-            builder = builder.use_rustls_tls();
+            builder = if self.tls.root_certificate.is_none() && self.tls.client_identity.is_none() {
+                builder
+                    .use_preconfigured_tls(system_roots_rustls_config(self.http2_prior_knowledge))
+            } else {
+                builder.use_rustls_tls()
+            };
+        } else {
+            // Native backends may still negotiate TLS 1.0 and 1.1.
+            builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_2);
         }
         if let Some(certificate) = self.tls.root_certificate {
             builder = builder
@@ -441,7 +461,7 @@ impl Default for HttpClientBuilder {
             chatgpt_cloudflare_cookie_store: false,
             chatgpt_cookie_store: None,
             request_logging: RequestLogging::Enabled,
-            tls_backend: TlsBackend::TransportDefault,
+            tls_backend: TlsBackend::Rustls,
             tls: HttpClientTlsConfig::default(),
             #[cfg(unix)]
             unix_socket: None,
@@ -449,6 +469,21 @@ impl Default for HttpClientBuilder {
             windows_proxy_pipe_path: None,
         }
     }
+}
+
+/// Reqwest reloads the platform trust store for every rustls client it configures itself, so
+/// clients that only need system roots share the coalesced native-root load instead.
+fn system_roots_rustls_config(http2_prior_knowledge: bool) -> rustls::ClientConfig {
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(crate::native_roots::load())
+        .with_no_client_auth();
+    // Reqwest does not set ALPN on a preconfigured TLS config.
+    config.alpn_protocols = if http2_prior_knowledge {
+        vec![b"h2".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    config
 }
 
 #[derive(Clone, Copy)]

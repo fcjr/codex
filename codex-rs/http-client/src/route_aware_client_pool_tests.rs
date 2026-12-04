@@ -299,8 +299,8 @@ async fn request_failures_classify_real_untrusted_certificate_handshakes() {
 }
 
 #[tokio::test]
-async fn request_failures_classify_real_untrusted_rustls_certificate_handshakes() {
-    assert_untrusted_certificate_classified(HttpClientBuilder::new().with_rustls_tls()).await;
+async fn request_failures_classify_real_untrusted_native_tls_certificate_handshakes() {
+    assert_untrusted_certificate_classified(HttpClientBuilder::new().with_native_tls()).await;
 }
 
 async fn assert_untrusted_certificate_classified(client_builder: HttpClientBuilder) {
@@ -594,46 +594,46 @@ async fn cached_tls_backend_only_changes_its_destination_and_route() {
         HttpClientBuilder::new(),
     )
     .with_tls_backend_fallback();
-    let rustls_url = "https://mcp.example.com/first";
-    let native_url = "https://another.example.com/first";
+    let native_tls_url = "https://mcp.example.com/first";
+    let rustls_url = "https://another.example.com/first";
     let proxied_url = "https://mcp.example.com/proxied";
     let proxy = OutboundProxyRoute::Proxy {
         url: "http://proxy.example.com".to_string(),
         no_proxy: None,
     };
     let resolver = FakeRouteResolver::new(HashMap::from([
+        (native_tls_url.to_string(), OutboundProxyRoute::Direct),
         (rustls_url.to_string(), OutboundProxyRoute::Direct),
-        (native_url.to_string(), OutboundProxyRoute::Direct),
         (proxied_url.to_string(), proxy),
     ]));
     let fallback_client = HttpClientBuilder::new()
-        .with_rustls_tls()
+        .with_native_tls()
         .build_for_resolved_route(
             &HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
             ClientRouteClass::Api,
             &OutboundProxyRoute::Direct,
         )
-        .expect("rustls client should build without proxy autodiscovery");
-    pool.rustls_clients
+        .expect("native TLS client should build without proxy autodiscovery");
+    pool.native_tls_clients
         .as_ref()
         .expect("TLS fallback cache")
         .remember(
-            &reqwest::Url::parse(rustls_url).expect("valid rustls URL"),
+            &reqwest::Url::parse(native_tls_url).expect("valid native TLS URL"),
             &OutboundProxyRoute::Direct,
             fallback_client,
         );
 
-    resolve_with(&pool, &resolver, rustls_url)
+    resolve_with(&pool, &resolver, native_tls_url)
         .await
-        .expect("remembered destination should build the rustls client");
+        .expect("remembered destination should build the native TLS client");
     assert_eq!(pool.clients.lock().expect("client cache lock").len(), 0);
 
-    resolve_with(&pool, &resolver, native_url)
+    resolve_with(&pool, &resolver, rustls_url)
         .await
-        .expect("another destination should retain its native TLS client");
+        .expect("another destination should retain its rustls client");
     resolve_with(&pool, &resolver, proxied_url)
         .await
-        .expect("another proxy route should retain its native TLS client");
+        .expect("another proxy route should retain its rustls client");
     assert_eq!(pool.clients.lock().expect("client cache lock").len(), 2);
 }
 
@@ -917,7 +917,7 @@ fn managed_request_timeout_covers_queued_transport_construction() {
             .now_or_never()
             .unwrap()
             .unwrap();
-        assert_eq!(backend, SelectedTlsBackend::TransportDefault);
+        assert_eq!(backend, SelectedTlsBackend::Rustls);
         drop(build_finished);
         assert_eq!(
             listener.accept().unwrap_err().kind(),
