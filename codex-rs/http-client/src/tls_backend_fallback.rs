@@ -1,28 +1,31 @@
 //! Narrow TLS backend fallback for delegated requests that select their route per destination.
 //!
-//! Native TLS remains the default. A recognized connection-time protocol negotiation failure can
-//! select rustls for one HTTPS origin and outbound route without changing other destinations.
+//! Rustls is the default. A recognized connection-time TLS failure can select the transport's
+//! native TLS backend for one HTTPS origin and outbound route without changing other
+//! destinations. Certificate validation failures never enable the fallback, so it cannot be
+//! used to bypass certificate checks.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::error::Error;
+use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
+
+use rustls::AlertDescription;
 
 use crate::OutboundProxyRoute;
 use crate::client::TransportClient;
 
-const MAX_CACHED_RUSTLS_DESTINATIONS: usize = 16;
-// Schannel maps TLS alert 70 (protocol_version) to SEC_E_UNSUPPORTED_FUNCTION.
-const SCHANNEL_PROTOCOL_VERSION_ERROR: i32 = 0x8009_0302_u32 as i32;
+const MAX_CACHED_NATIVE_TLS_DESTINATIONS: usize = 16;
 
 #[derive(Clone, Default)]
-pub(crate) struct RustlsClientCache {
-    state: Arc<Mutex<RustlsClientCacheState>>,
+pub(crate) struct NativeTlsClientCache {
+    state: Arc<Mutex<NativeTlsClientCacheState>>,
 }
 
 #[derive(Default)]
-struct RustlsClientCacheState {
+struct NativeTlsClientCacheState {
     destinations: HashSet<DestinationRoute>,
     clients: HashMap<OutboundProxyRoute, TransportClient>,
 }
@@ -34,8 +37,12 @@ struct DestinationRoute {
     route: OutboundProxyRoute,
 }
 
-impl RustlsClientCache {
-    pub(crate) fn requires_rustls(&self, url: &reqwest::Url, route: &OutboundProxyRoute) -> bool {
+impl NativeTlsClientCache {
+    pub(crate) fn requires_native_tls(
+        &self,
+        url: &reqwest::Url,
+        route: &OutboundProxyRoute,
+    ) -> bool {
         let Some(destination) = DestinationRoute::new(url, route) else {
             return false;
         };
@@ -71,7 +78,7 @@ impl RustlsClientCache {
         if state.destinations.contains(&destination) {
             return;
         }
-        if state.destinations.len() >= MAX_CACHED_RUSTLS_DESTINATIONS
+        if state.destinations.len() >= MAX_CACHED_NATIVE_TLS_DESTINATIONS
             && let Some(destination_to_evict) = state.destinations.iter().next().cloned()
         {
             state.destinations.remove(&destination_to_evict);
@@ -101,7 +108,7 @@ impl DestinationRoute {
     }
 }
 
-pub(crate) fn should_retry_with_rustls(error: &reqwest::Error) -> bool {
+pub(crate) fn should_retry_with_native_tls(error: &reqwest::Error) -> bool {
     error.is_connect() && !error.is_timeout() && error.source().is_some_and(has_retryable_tls_error)
 }
 
@@ -128,27 +135,37 @@ fn has_retryable_tls_error(error: &(dyn Error + 'static)) -> bool {
             return false;
         }
 
-        // macOS Secure Transport reports the protocol alert as "bad protocol version".
-        let is_macos_protocol_version_error = message.contains("bad protocol version");
-        // Linux OpenSSL reports the peer's "tlsv1 alert protocol version".
-        let is_linux_protocol_version_error = message.contains("tlsv1 alert protocol version");
-        // Windows Schannel may expose the protocol alert as a raw or formatted OS error.
-        let is_schannel_protocol_version_error = error
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::raw_os_error)
-            == Some(SCHANNEL_PROTOCOL_VERSION_ERROR)
-            || message.contains("(os error -2146893054)")
-            || message.contains("0x80090302");
-        if is_macos_protocol_version_error
-            || is_linux_protocol_version_error
-            || is_schannel_protocol_version_error
+        if error
+            .downcast_ref::<rustls::Error>()
+            .is_some_and(is_negotiation_failure)
         {
             recognized_negotiation_failure = true;
         }
-        source = error.source();
+        // io::Error::source skips its inner error, which may itself be the rustls error.
+        source = match error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+        {
+            Some(inner) => Some(inner),
+            None => error.source(),
+        };
     }
 
     recognized_negotiation_failure
+}
+
+/// Only failures to agree on protocol parameters qualify. Other alerts and malformed records
+/// can be forged by an on-path attacker to force a weaker backend.
+fn is_negotiation_failure(error: &rustls::Error) -> bool {
+    matches!(
+        error,
+        rustls::Error::PeerIncompatible(_)
+            | rustls::Error::AlertReceived(
+                AlertDescription::ProtocolVersion
+                    | AlertDescription::HandshakeFailure
+                    | AlertDescription::InsufficientSecurity
+            )
+    )
 }
 
 #[cfg(test)]

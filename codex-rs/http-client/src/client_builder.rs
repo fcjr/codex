@@ -54,8 +54,8 @@ pub struct HttpClientBuilder {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum TlsBackend {
-    #[default]
     TransportDefault,
+    #[default]
     Rustls,
 }
 
@@ -107,8 +107,6 @@ impl HttpClientBuilder {
 
     /// Uses HTTP/2 for SDKs such as gRPC that require framed bidirectional bodies.
     pub fn http2_prior_knowledge(mut self) -> Self {
-        // Native TLS may lack ALPN support; HTTPS HTTP/2 requires advertising h2.
-        self.tls_backend = TlsBackend::Rustls;
         self.http2_prior_knowledge = true;
         self
     }
@@ -149,9 +147,22 @@ impl HttpClientBuilder {
         self.request_logging == RequestLogging::Enabled
     }
 
-    pub(crate) fn with_rustls_tls(mut self) -> Self {
-        self.tls_backend = TlsBackend::Rustls;
+    /// Uses the transport's default native TLS backend instead of rustls.
+    ///
+    /// This exists for the per-destination TLS backend fallback. Client identities and
+    /// HTTP/2 prior knowledge still require rustls.
+    pub(crate) fn with_native_tls(mut self) -> Self {
+        self.tls_backend = TlsBackend::TransportDefault;
         self
+    }
+
+    fn uses_rustls(&self) -> bool {
+        self.tls_backend == TlsBackend::Rustls || self.requires_rustls()
+    }
+
+    pub(crate) fn requires_rustls(&self) -> bool {
+        // Native TLS may lack ALPN support; HTTPS HTTP/2 requires advertising h2.
+        self.http2_prior_knowledge || self.tls.client_identity.is_some()
     }
 
     /// Sends HTTP/2 keepalive pings while a request stream is open.
@@ -395,9 +406,12 @@ impl HttpClientBuilder {
                 .http2_keep_alive_interval(interval)
                 .http2_keep_alive_timeout(timeout);
         }
-        if self.tls_backend == TlsBackend::Rustls || self.tls.client_identity.is_some() {
+        if self.uses_rustls() {
             ensure_rustls_crypto_provider();
             builder = builder.use_rustls_tls();
+        } else {
+            // Native backends may still negotiate TLS 1.0 and 1.1.
+            builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_2);
         }
         if let Some(certificate) = self.tls.root_certificate {
             builder = builder
@@ -441,7 +455,7 @@ impl Default for HttpClientBuilder {
             chatgpt_cloudflare_cookie_store: false,
             chatgpt_cookie_store: None,
             request_logging: RequestLogging::Enabled,
-            tls_backend: TlsBackend::TransportDefault,
+            tls_backend: TlsBackend::Rustls,
             tls: HttpClientTlsConfig::default(),
             #[cfg(unix)]
             unix_socket: None,

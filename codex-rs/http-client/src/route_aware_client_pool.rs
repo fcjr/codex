@@ -27,7 +27,7 @@ use crate::RouteFailureClass;
 use crate::client::HttpClientBackend;
 use crate::client::TransportClient;
 use crate::client_builder::ProxyRouting;
-use crate::tls_backend_fallback::RustlsClientCache;
+use crate::tls_backend_fallback::NativeTlsClientCache;
 
 const MAX_CACHED_ROUTES: usize = 16;
 
@@ -41,8 +41,8 @@ enum CustomCaFallback {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectedTlsBackend {
-    TransportDefault,
-    RustlsFallback,
+    Rustls,
+    NativeTlsFallback,
 }
 
 #[derive(Default)]
@@ -66,7 +66,7 @@ pub struct RouteAwareClientPool {
     direct_proxy: bool,
     clients: Arc<Mutex<HashMap<OutboundProxyRoute, TransportClient>>>,
     client_build: Arc<tokio::sync::Mutex<ClientBuildState>>,
-    rustls_clients: Option<RustlsClientCache>,
+    native_tls_clients: Option<NativeTlsClientCache>,
 }
 
 impl fmt::Debug for RouteAwareClientPool {
@@ -310,7 +310,7 @@ impl RouteAwareClientPool {
             direct_proxy: false,
             clients: Arc::new(Mutex::new(HashMap::new())),
             client_build: Arc::default(),
-            rustls_clients: None,
+            native_tls_clients: None,
         }
     }
 
@@ -358,13 +358,14 @@ impl RouteAwareClientPool {
         Some(pool)
     }
 
-    /// Retries recognized TLS protocol-negotiation failures once using rustls.
+    /// Retries recognized rustls connection-time TLS failures once using the native TLS backend.
     ///
     /// Successful fallback is remembered for each HTTPS origin and resolved outbound route.
-    /// Rustls clients are reused across fallback destinations that share a route, while other
-    /// destinations retain the existing transport-default backend.
+    /// Native TLS clients are reused across fallback destinations that share a route, while
+    /// other destinations retain the default rustls backend. Certificate validation failures
+    /// never trigger the fallback.
     pub fn with_tls_backend_fallback(mut self) -> Self {
-        self.rustls_clients = Some(RustlsClientCache::default());
+        self.native_tls_clients = Some(NativeTlsClientCache::default());
         self
     }
 
@@ -534,12 +535,12 @@ impl RouteAwareClientPool {
             .await
             .map_err(RouteAwareClientPoolError::BuildTask)?;
         }
-        if let Some(rustls_clients) = self.rustls_clients.as_ref()
+        if let Some(native_tls_clients) = self.native_tls_clients.as_ref()
             && let Ok(url) = reqwest::Url::parse(request_url)
-            && rustls_clients.requires_rustls(&url, &route)
-            && let Some(client) = rustls_clients.client_for_route(&route)
+            && native_tls_clients.requires_native_tls(&url, &route)
+            && let Some(client) = native_tls_clients.client_for_route(&route)
         {
-            return Ok((route, client, SelectedTlsBackend::RustlsFallback));
+            return Ok((route, client, SelectedTlsBackend::NativeTlsFallback));
         }
         {
             let clients = match self.clients.lock() {
@@ -549,7 +550,7 @@ impl RouteAwareClientPool {
                 }
             };
             if let Some(client) = clients.get(&route) {
-                return Ok((route, client.clone(), SelectedTlsBackend::TransportDefault));
+                return Ok((route, client.clone(), SelectedTlsBackend::Rustls));
             }
         }
 
@@ -559,7 +560,7 @@ impl RouteAwareClientPool {
                 panic!("route-aware client cache lock should not be poisoned: {error}")
             });
             if let Some(client) = clients.get(&route) {
-                return Ok((route, client.clone(), SelectedTlsBackend::TransportDefault));
+                return Ok((route, client.clone(), SelectedTlsBackend::Rustls));
             }
         }
         let client_builder = self.client_builder_for_route();
@@ -605,7 +606,7 @@ impl RouteAwareClientPool {
         })
         .await
         .map_err(RouteAwareClientPoolError::BuildTask)??;
-        Ok((route, client, SelectedTlsBackend::TransportDefault))
+        Ok((route, client, SelectedTlsBackend::Rustls))
     }
 
     fn follows_redirects_manually(&self) -> bool {
@@ -614,7 +615,7 @@ impl RouteAwareClientPool {
                 == OutboundProxyPolicy::RespectSystemProxy
                 || self.http_client_factory.network_policy().is_managed()
                 || self.http_client_factory.protects_sensitive_headers()
-                || self.rustls_clients.is_some())
+                || self.native_tls_clients.is_some())
     }
 
     fn client_builder_for_route(&self) -> HttpClientBuilder {
@@ -625,11 +626,11 @@ impl RouteAwareClientPool {
         }
     }
 
-    fn rustls_client_for_route(
+    fn native_tls_client_for_route(
         &self,
         route: &OutboundProxyRoute,
     ) -> Result<TransportClient, RouteAwareClientPoolError> {
-        let mut client_builder = self.client_builder.clone().with_rustls_tls();
+        let mut client_builder = self.client_builder.clone().with_native_tls();
         if self.follows_redirects_manually() {
             client_builder = client_builder.without_redirects();
         }
