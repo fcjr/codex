@@ -386,6 +386,7 @@ impl HttpClientBuilder {
     }
 
     fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
+        let uses_rustls = self.uses_rustls();
         let mut builder = reqwest::Client::builder();
         #[cfg(unix)]
         if let Some(path) = self.unix_socket {
@@ -406,9 +407,14 @@ impl HttpClientBuilder {
                 .http2_keep_alive_interval(interval)
                 .http2_keep_alive_timeout(timeout);
         }
-        if self.uses_rustls() {
+        if uses_rustls {
             ensure_rustls_crypto_provider();
-            builder = builder.use_rustls_tls();
+            builder = if self.tls.root_certificate.is_none() && self.tls.client_identity.is_none() {
+                builder
+                    .use_preconfigured_tls(system_roots_rustls_config(self.http2_prior_knowledge))
+            } else {
+                builder.use_rustls_tls()
+            };
         } else {
             // Native backends may still negotiate TLS 1.0 and 1.1.
             builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_2);
@@ -463,6 +469,21 @@ impl Default for HttpClientBuilder {
             windows_proxy_pipe_path: None,
         }
     }
+}
+
+/// Reqwest reloads the platform trust store for every rustls client it configures itself, so
+/// clients that only need system roots share the coalesced native-root load instead.
+fn system_roots_rustls_config(http2_prior_knowledge: bool) -> rustls::ClientConfig {
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(crate::native_roots::load())
+        .with_no_client_auth();
+    // Reqwest does not set ALPN on a preconfigured TLS config.
+    config.alpn_protocols = if http2_prior_knowledge {
+        vec![b"h2".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    config
 }
 
 #[derive(Clone, Copy)]
